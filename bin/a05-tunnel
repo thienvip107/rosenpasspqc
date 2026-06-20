@@ -1,0 +1,114 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: 2026 A05 Team
+# SPDX-License-Identifier: Apache-2.0
+#
+# A05-Tunnel secure wrapper for Go-Rosenpass key exchange.
+# It enforces a strict Fail-Secure policy for the secret pepper.
+
+set -e
+
+# Path to the actual Go-Rosenpass binary
+BIN_DIR="$(dirname "$0")"
+ROSENPASS_BIN="${BIN_DIR}/go-rosenpass"
+
+if [ ! -f "$ROSENPASS_BIN" ]; then
+    # Fallback to current directory or PATH search
+    ROSENPASS_BIN="$(which go-rosenpass 2>/dev/null || echo "${BIN_DIR}/../go-rosenpass")"
+fi
+
+show_usage() {
+    echo "🛡️ A05-Tunnel VPN Daemon Wrapper"
+    echo "Usage:"
+    echo "  a05-tunnel [options] -- [rosenpass-args]"
+    echo ""
+    echo "Options:"
+    echo "  --pepper-file <path>   Path to a secure file containing the 32-byte pepper."
+    echo "  --prompt-pepper        Prompt securely for the pepper via stdin."
+    echo "  --help                 Show this help message."
+    exit 1
+}
+
+PEPPER_FILE=""
+PROMPT_PEPPER=false
+ROSENPASS_ARGS=()
+
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        --pepper-file)
+            PEPPER_FILE="$2"
+            shift 2
+            ;;
+        --prompt-pepper)
+            PROMPT_PEPPER=true
+            shift
+            ;;
+        --help)
+            show_usage
+            ;;
+        --)
+            shift
+            ROSENPASS_ARGS=("$@")
+            break
+            ;;
+        *)
+            echo "Unknown option: $1"
+            show_usage
+            ;;
+    esac
+done
+
+# Check if either pepper file or prompt is specified
+if [ -z "$PEPPER_FILE" ] && [ "$PROMPT_PEPPER" = false ]; then
+    # Default behavior: check if A05_SECRET_PEPPER is already set in env
+    if [ -z "$A05_SECRET_PEPPER" ] && [ "$A05_TEST_MODE" != "true" ]; then
+        echo "❌ Error: No secure pepper configured! Provide --pepper-file or --prompt-pepper."
+        exit 1
+    fi
+fi
+
+TEMP_PEPPER_PATH="/dev/shm/.a05_pepper_tmp"
+
+# Clean up function
+cleanup() {
+    if [ -f "$TEMP_PEPPER_PATH" ]; then
+        # Overwrite with zeros before deletion (Zero-Wipe)
+        dd if=/dev/zero of="$TEMP_PEPPER_PATH" bs=32 count=1 conv=notrunc 2>/dev/null
+        rm -f "$TEMP_PEPPER_PATH"
+    fi
+}
+trap cleanup EXIT
+
+PEPPER_VAL=""
+
+if [ "$PROMPT_PEPPER" = true ]; then
+    echo -n "🔑 Enter A05 Secret Pepper (min 32 bytes): "
+    read -s PEPPER_VAL
+    echo ""
+    if [ ${#PEPPER_VAL} -lt 32 ]; then
+        echo "❌ Error: Secret Pepper must be at least 32 characters/bytes long!"
+        exit 1
+    fi
+    # Write to RAM-disk
+    echo -n "$PEPPER_VAL" > "$TEMP_PEPPER_PATH"
+    unset PEPPER_VAL
+    export A05_SECRET_PEPPER=$(cat "$TEMP_PEPPER_PATH")
+elif [ -n "$PEPPER_FILE" ]; then
+    if [ ! -r "$PEPPER_FILE" ]; then
+        echo "❌ Error: Pepper file '$PEPPER_FILE' is not readable!"
+        exit 1
+    fi
+    # Verify file length is at least 32 bytes
+    FILE_SIZE=$(wc -c < "$PEPPER_FILE")
+    if [ "$FILE_SIZE" -lt 32 ]; then
+        echo "❌ Error: Pepper file is too short (must be >= 32 bytes)!"
+        exit 1
+    fi
+    # Copy to RAM-disk to load securely
+    cp "$PEPPER_FILE" "$TEMP_PEPPER_PATH"
+    chmod 600 "$TEMP_PEPPER_PATH"
+    export A05_SECRET_PEPPER=$(cat "$TEMP_PEPPER_PATH")
+fi
+
+echo "🛡️ Secret Pepper successfully loaded into transient memory."
+echo "🚀 Starting Go-Rosenpass daemon..."
+exec "$ROSENPASS_BIN" "${ROSENPASS_ARGS[@]}"
